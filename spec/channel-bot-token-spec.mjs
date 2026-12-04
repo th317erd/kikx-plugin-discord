@@ -488,3 +488,53 @@ test('the boot-path typing subscription waits with the pool — no warn, subscri
   assert.deepEqual(built.captured.subscribes[0].options.sessions, ['session-1'],
     'the boot-path subscription must be scoped to the bound session');
 });
+
+// --- the onInit pool wait must fit inside the host's 15s loader cap ---------
+// Production incident (atlas 2026-12-02T03:12:16Z, image 284ffaa): the first
+// identity-branch boot built the discord plugin migrations at ~16s. onInit's
+// pool wait ran to 60_000ms while the host caps onInit at 15000ms
+// (plugin-loader.mjs SETUP_TIMEOUT_MS, withTimeout on the onInit call), so the
+// loader TIMED OUT and rolled the plugin back — mounts and registrations gone
+// (/api/plugins/discord/health answered 404) — while the abandoned promise chain
+// kept running and dialed the gateway anyway ("ready as Miri" 0.6s after the
+// timeout): a half-loaded plugin owning a transport it no longer registers for.
+// This pins both halves of the repair: the wait is budgeted under the cap, and a
+// pool that never arrives inside the budget DEFERS the dial (kicked, not
+// awaited) so onInit returns instead of blowing the cap.
+test('the onInit pool wait stays under the loader cap and a late pool defers the dial', async () => {
+  let savedWait = globalThis.__KIKX_DISCORD_ONINIT_POOL_WAIT_MS__;
+  let savedWebSocket = globalThis.WebSocket;
+  let savedFetch = globalThis.fetch;
+  FakeSocket.instances = [];
+  globalThis.WebSocket = class extends FakeSocket {};
+  globalThis.__KIKX_DISCORD_ONINIT_POOL_WAIT_MS__ = 120;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ url: "wss://gateway.test" }) });
+  try {
+    // (a) the pool arrives AFTER the budget: onInit returns inside the budget
+    //     with no dial yet, then the kicked gatewayLoop completes the startup.
+    let dbReady = false;
+    let built = buildPlugin({
+      gatewayEnabled: true,
+      config: { '/kikx/discord/bot/token': LEGACY_TOKEN },
+      bindings: [{ channel_id: CHANNEL, session_id: 'session-1', bot_key: 'squeak' }],
+      hasPluginMigrations: true,
+      pluginMigrationsPool: () => (dbReady ? {} : null),
+    });
+    let startedAt = Date.now();
+    await built.plugin.onInit();
+    let elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 5_000,
+      `onInit must return inside its budget (host cap 15000ms), took ${elapsed}ms`);
+    assert.equal(FakeSocket.instances.length, 0,
+      'the dial must be DEFERRED, not awaited, when the pool misses the budget — awaiting is what blew the cap');
+    setTimeout(() => { dbReady = true; }, 40);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(FakeSocket.instances.length > 0,
+      'the deferred gatewayLoop must still dial once the pool appears — deferral may not become silence');
+  } finally {
+    globalThis.__KIKX_DISCORD_ONINIT_POOL_WAIT_MS__ = savedWait;
+    globalThis.WebSocket = savedWebSocket;
+    if (savedFetch !== undefined) globalThis.fetch = savedFetch;
+    else delete globalThis.fetch;
+  }
+});

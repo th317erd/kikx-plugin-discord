@@ -1449,15 +1449,35 @@ export function setup(provide) {
         // spec:416, Avatar 2026-11-13). Bounded, and a no-op where no
         // pluginMigrations context exists; if the deadline passes we proceed --
         // loadChannelBindings' retry guard still covers the first load.
-        let poolReady = await whenPluginMigrationPoolReady({ waitMs: 60_000 });
-        if (!poolReady && typeof context?.has === 'function' && context.has('pluginMigrations'))
-          console.warn('[discord] migration pool still absent after 60s; booting anyway — the binding retry guard covers the first load');
+        // The host caps onInit at 15000ms (plugin-loader.mjs:17 SETUP_TIMEOUT_MS,
+        // withTimeout on the onInit call at :311) and its catch ROLLS THE PLUGIN
+        // BACK — mounts, registrations, grants — while the abandoned promise chain
+        // keeps running (atlas 2026-12-02T03:12:16Z, image 284ffaa: identity-branch
+        // migrations took ~16s, the 60_000ms wait blew the cap,
+        // /api/plugins/discord/health answered 404 while the still-running chain
+        // dialed "ready as Miri" 0.6s later). So this wait is BUDGETED under the
+        // cap (8s: pool + load + dial stay inside 15s), overridable for specs
+        // through the same globalThis seam the loader uses for its own timeout.
+        let poolNeeded = typeof context?.has === 'function' && context.has('pluginMigrations');
+        let waitBudgetMs = Number(globalThis.__KIKX_DISCORD_ONINIT_POOL_WAIT_MS__) || 8_000;
+        let poolReady = await whenPluginMigrationPoolReady({ waitMs: waitBudgetMs });
+        if (!poolReady && poolNeeded)
+          console.warn(`[discord] migration pool still absent after ${Math.round(waitBudgetMs / 1000)}s; booting anyway — the binding retry guard covers the first load`);
         // Bindings FIRST: loadChannelBindings subscribes typing to every row it
         // reads, so the indicator's sessions are known before the gateway can
         // route a single frame -- with no inbound message required (the root-cause
         // fix; the not-ready window retries from gatewayLoop's refreshInboundConfig).
         await loadChannelBindings();
-        return gatewayLoop();
+        if (poolReady || !poolNeeded)
+          return gatewayLoop();
+        // Slow path: the budget elapsed with no pool. Awaiting gatewayLoop here
+        // would put ITS 60s wait inside this capped promise — exactly the timeout
+        // that rolled the plugin back — so the dial is KICKED, not awaited:
+        // onInit returns with every registration intact, and gatewayLoop's own
+        // bounded wait finishes startup when the pool finally appears.
+        console.warn('[discord] deferring the gateway dial past the onInit budget — gatewayLoop will finish startup on its own pool wait');
+        gatewayLoop().catch((error) => console.error(`[discord] deferred gateway start failed: ${error?.message || error}`));
+        return;
       },
       onShutdown() {
         stopped = true;
