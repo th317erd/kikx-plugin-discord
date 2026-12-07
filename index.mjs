@@ -18,6 +18,7 @@ import { DiscordGateway, DEFAULT_INTENTS } from './gateway.mjs';
 import { DiscordInboundRouter, REPLY_HINT_MARKER } from './inbound-router.mjs';
 import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs';
 import { registerDiscordTools } from './discord-tools.mjs';
+import { registerBindingTools } from './channel-bindings.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
 
@@ -622,7 +623,7 @@ export function setup(provide) {
     // to actors in the discord: namespace. A general capability-granting tool living
     // inside a transport plugin would be a backdoor, so this one cannot grant authority
     // it could not itself use.
-    const GRANTABLE_ACTIONS = new Set(['discord.inbound', 'discord.send', 'discord.read', 'discord.react']);
+    const GRANTABLE_ACTIONS = new Set(['discord.inbound', 'discord.send', 'discord.read', 'discord.react', 'discord.bind']);
 
     class PolicyGrantTool extends PluginInterface {
       static pluginID = 'discord';
@@ -761,6 +762,19 @@ export function setup(provide) {
     }
 
     registry.registerTool('discord:policy_revoke', PolicyRevokeTool);
+
+    // Channel bindings as an ordinary capability: "attach this Discord channel to my bot"
+    // was previously hand-written SQL (see sql/005). Passing reloadBindings is what stops a
+    // written binding from being silently inert - the transport decides identity from cached
+    // maps, so the tool must refresh them and then read the row back.
+    registerBindingTools({
+      registry,
+      authorize,
+      db,
+      PluginInterface,
+      reloadBindings: loadChannelBindings,
+      legacyBotKey: LEGACY_BOT_KEY,
+    });
 
     // Read + reaction + file tools (7 more, 10 registered in total). Registered
     // HERE, from the entry point: a correct module nothing enters is the defect

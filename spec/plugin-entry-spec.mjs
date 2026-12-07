@@ -134,6 +134,11 @@ test('the plugin still registers its tool and migrations', () => {
     'discord:send',
     'discord:policy_grant',
     'discord:policy_revoke',
+    // Bindings are registered here too, for the same reason: a binding tool nobody can
+    // reach from setup() would leave "attach this channel to my bot" as hand-written SQL.
+    'discord:bind_channel',
+    'discord:unbind_channel',
+    'discord:bindings',
     'discord:list_servers',
     'discord:list_channels',
     'discord:list_threads',
