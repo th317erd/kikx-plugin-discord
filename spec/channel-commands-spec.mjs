@@ -1,7 +1,8 @@
 'use strict';
 
 // =============================================================================
-// /bind, /unbind, /bindings — the command layer must not become a second rulebook
+// /discord-bind, /discord-unbind, /discord-bindings — the command layer must not become
+// a second rulebook
 // =============================================================================
 // These commands are only trustworthy if they (a) reach the tool that owns the authority
 // check and (b) report what that tool actually reported. A command that re-implemented the
@@ -99,13 +100,13 @@ async function run(commands, registry, name, args, frame = { authorID: ACTOR }) 
   });
 }
 
-test('setup() registers /bind, /unbind and /bindings', () => {
+test('setup() registers /discord-bind, /discord-unbind and /discord-bindings', () => {
   let { commands } = buildPlugin();
-  for (let name of ['bind', 'unbind', 'bindings'])
+  for (let name of ['discord-bind', 'discord-unbind', 'discord-bindings'])
     assert.ok(commands.get(name), `/${name} is not registered`);
 });
 
-test('/bind hands a normalised channel and the caller identity to the tool', async () => {
+test('/discord-bind hands a normalised channel and the caller identity to the tool', async () => {
   // The real tool normalises and returns the bare id; the stub mirrors that contract so
   // the assertion is about what the command REPORTS, not about the stub echoing its input.
   let Stub = stubTool((params) => ({
@@ -114,7 +115,7 @@ test('/bind hands a normalised channel and the caller identity to the tool', asy
     session: params.session, bot: params.bot, previous: null,
   }));
   let { commands, registry } = buildPlugin({ tools: { 'discord:bind_channel': Stub } });
-  let result = await run(commands, registry, 'bind', [`<#${CHANNEL}>`, SESSION, 'miri']);
+  let result = await run(commands, registry, 'discord-bind', [`<#${CHANNEL}>`, SESSION, 'miri']);
   assert.equal(result.status, 'ok');
   assert.equal(Stub.lastParams.channel, `<#${CHANNEL}>`, 'the command passes the raw form; the tool owns normalisation');
   assert.equal(Stub.lastParams.actor, ACTOR, 'the actor is the person typing, not a service identity');
@@ -126,7 +127,7 @@ test('/bind hands a normalised channel and the caller identity to the tool', asy
 test('a denied bind is an error carrying the tool reason, not a cheerful success', async () => {
   let Stub = stubTool({ bound: false, denied: true, reason: 'this channel is bound to another session' });
   let { commands, registry } = buildPlugin({ tools: { 'discord:bind_channel': Stub } });
-  let result = await run(commands, registry, 'bind', [CHANNEL, SESSION]);
+  let result = await run(commands, registry, 'discord-bind', [CHANNEL, SESSION]);
   assert.equal(result.status, 'error');
   assert.match(result.message, /bound to another session/);
 });
@@ -134,7 +135,7 @@ test('a denied bind is an error carrying the tool reason, not a cheerful success
 test('an unverified write is reported as an error with a warning', async () => {
   let Stub = stubTool({ bound: true, verified: false, channel: CHANNEL, session: SESSION, bot: 'default', previous: null });
   let { commands, registry } = buildPlugin({ tools: { 'discord:bind_channel': Stub } });
-  let result = await run(commands, registry, 'bind', [CHANNEL, SESSION]);
+  let result = await run(commands, registry, 'discord-bind', [CHANNEL, SESSION]);
   assert.equal(result.status, 'error');
   assert.match(result.message, /did not read back/);
 });
@@ -142,12 +143,12 @@ test('an unverified write is reported as an error with a warning', async () => {
 test('missing arguments print usage and touch no tool', async () => {
   let Stub = stubTool(() => { throw new Error('the tool must not be called'); });
   let { commands, registry } = buildPlugin({ tools: { 'discord:bind_channel': Stub } });
-  let result = await run(commands, registry, 'bind', [CHANNEL]);
+  let result = await run(commands, registry, 'discord-bind', [CHANNEL]);
   assert.equal(result.status, 'error');
-  assert.match(result.message, /Usage: \/bind/);
+  assert.match(result.message, /Usage: \/discord-bind/);
 });
 
-test('/bindings lists every channel a bot owns', async () => {
+test('/discord-bindings lists every channel a bot owns', async () => {
   let Stub = stubTool({
     listed: true,
     count: 2,
@@ -157,7 +158,7 @@ test('/bindings lists every channel a bot owns', async () => {
     ],
   });
   let { commands, registry } = buildPlugin({ tools: { 'discord:bindings': Stub } });
-  let result = await run(commands, registry, 'bindings', [SESSION]);
+  let result = await run(commands, registry, 'discord-bindings', [SESSION]);
   assert.equal(result.status, 'ok');
   assert.match(result.message, /2 bindings/);
   assert.match(result.message, new RegExp(CHANNEL));
@@ -168,15 +169,15 @@ test('/bindings lists every channel a bot owns', async () => {
 test('an empty binding list says so instead of printing a bare count', async () => {
   let Stub = stubTool({ listed: true, count: 0, bindings: [] });
   let { commands, registry } = buildPlugin({ tools: { 'discord:bindings': Stub } });
-  let result = await run(commands, registry, 'bindings', []);
+  let result = await run(commands, registry, 'discord-bindings', []);
   assert.equal(result.status, 'ok');
   assert.equal(result.message, 'No channel bindings.');
 });
 
-test('/unbind refuses cleanly when the row belongs to someone else', async () => {
+test('/discord-unbind refuses cleanly when the row belongs to someone else', async () => {
   let Stub = stubTool({ unbound: false, reason: 'no binding for this channel belongs to that session; nothing was removed' });
   let { commands, registry } = buildPlugin({ tools: { 'discord:unbind_channel': Stub } });
-  let result = await run(commands, registry, 'unbind', [CHANNEL, SESSION]);
+  let result = await run(commands, registry, 'discord-unbind', [CHANNEL, SESSION]);
   assert.equal(result.status, 'error');
   assert.match(result.message, /nothing was removed/);
 });

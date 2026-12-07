@@ -15,24 +15,27 @@
 //
 // The actor is the speaking identity, so the grant is checked against the person typing,
 // not against a service account the command happens to run under.
+//
+// Names are namespaced (`discord-bind`, not `bind`): this is a generic plugin host, and a
+// bare `bind` would squat a word any other plugin could legitimately want.
 
 const USAGE = {
   bind: [
-    'Usage: /bind <#channel> <session> [bot]',
-    '  /bind #1471361561955143773 aaa31337-7f4a-4684-aa85-e13eb03b6de0 miri',
+    'Usage: /discord-bind <#channel> <session> [bot]',
+    '  /discord-bind #1471361561955143773 aaa31337-7f4a-4684-aa85-e13eb03b6de0 miri',
     '',
     'Attaches an inbound Discord channel to a Kikx session and the bot identity that',
     'answers there. One bot may own many channels. Re-binding a channel that belongs to',
     'another session needs a grant covering that session too.',
   ].join('\n'),
   unbind: [
-    'Usage: /unbind <#channel> <session>',
+    'Usage: /discord-unbind <#channel> <session>',
     '',
     'Removes a binding only if that session owns it. Another session\'s binding is never',
     'removed by this command.',
   ].join('\n'),
   bindings: [
-    'Usage: /bindings [session]',
+    'Usage: /discord-bindings [session]',
     '',
     'Lists channel bindings, optionally limited to one session.',
   ].join('\n'),
@@ -77,7 +80,6 @@ export function createChannelCommands() {
   class BindCommand {
     static description = 'Attach a Discord channel to a Kikx session and bot identity.';
     static usage = USAGE.bind;
-    static aliases = ['bind-channel', 'bind_channel'];
 
     async execute({ args, frame, session, services }) {
       let [channel, sessionID, bot] = tokens(args);
@@ -106,7 +108,6 @@ export function createChannelCommands() {
   class UnbindCommand {
     static description = 'Detach a Discord channel from the session that owns it.';
     static usage = USAGE.unbind;
-    static aliases = ['unbind-channel', 'unbind_channel'];
 
     async execute({ args, frame, session, services }) {
       let [channel, sessionID] = tokens(args);
@@ -135,7 +136,6 @@ export function createChannelCommands() {
   class BindingsCommand {
     static description = 'List Discord channel bindings.';
     static usage = USAGE.bindings;
-    static aliases = ['list-bindings', 'list_bindings'];
 
     async execute({ args, frame, session, services }) {
       let [sessionID] = tokens(args);
@@ -163,9 +163,9 @@ export function registerChannelCommands({ registerCommand }) {
     throw new TypeError('registerChannelCommands needs registerCommand()');
 
   let { BindCommand, UnbindCommand, BindingsCommand } = createChannelCommands();
-  registerCommand('bind', BindCommand);
-  registerCommand('unbind', UnbindCommand);
-  registerCommand('bindings', BindingsCommand);
+  registerCommand('discord-bind', BindCommand);
+  registerCommand('discord-unbind', UnbindCommand);
+  registerCommand('discord-bindings', BindingsCommand);
   return { BindCommand, UnbindCommand, BindingsCommand };
 }
 
