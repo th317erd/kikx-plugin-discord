@@ -19,6 +19,7 @@ import { DiscordInboundRouter, REPLY_HINT_MARKER } from './inbound-router.mjs';
 import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs';
 import { registerDiscordTools } from './discord-tools.mjs';
 import { registerBindingTools } from './channel-bindings.mjs';
+import { registerChannelCommands } from './channel-commands.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
 
@@ -47,7 +48,7 @@ const CLIENT_MODULES = new Map([
 ]);
 
 export function setup(provide) {
-  return provide(({ context, registry, mountHttp, authorize, db, registerMigrations, appendToSession, appendFrame, appendToSessionQuietly, readConfig, subscribe }) => {
+  return provide(({ context, registry, mountHttp, authorize, db, registerMigrations, registerCommand, appendToSession, appendFrame, appendToSessionQuietly, readConfig, subscribe }) => {
     registerMigrations({ directory: 'sql' });
     let PluginInterface = registry.getClass('PluginInterface');
     if (!PluginInterface)
@@ -775,6 +776,14 @@ export function setup(provide) {
       reloadBindings: loadChannelBindings,
       legacyBotKey: LEGACY_BOT_KEY,
     });
+
+    // The same capability as a chat line: "/bind <#channel> <session> [bot>". The
+    // command parses and reports; it deliberately does not re-implement the authority
+    // check, the cache reload or the adoption guard - it calls the tool that owns them,
+    // so the two can never disagree about who may bind what.
+    if (typeof registerCommand === 'function') {
+      registerChannelCommands({ registerCommand });
+    }
 
     // Read + reaction + file tools (7 more, 10 registered in total). Registered
     // HERE, from the entry point: a correct module nothing enters is the defect
