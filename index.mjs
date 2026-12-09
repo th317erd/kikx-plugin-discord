@@ -20,6 +20,7 @@ import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs'
 import { registerDiscordTools } from './discord-tools.mjs';
 import { registerBindingTools } from './channel-bindings.mjs';
 import { registerChannelCommands } from './channel-commands.mjs';
+import { isLazyPoolNotReady } from './db-not-ready.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
 
@@ -131,10 +132,28 @@ export function setup(provide) {
           // map. Callers that merely await the load see no difference.
           return true;
         } catch (error) {
-          // Before sql/005 has run (or with a driver that reports no rows) the maps
-          // stay empty and every channel falls back to the legacy token: the
-          // pre-multi-bot behaviour, safe by construction. The next identity
-          // decision tries again — a failed load is never cached as final.
+          // Two different things wear the same shape here, and conflating them is what
+          // produced a once-per-boot ERROR that looked like a broken binding table when it
+          // was only a lazy pool (kink 2).
+          //
+          //   (a) the pool does not exist yet: create-server wraps the database as
+          //       { query: () => pool.query(...) } and pool is created lazily by the
+          //       migration run, so dereferencing it throws "Cannot read properties of
+          //       null (reading 'query')". That is the boot window, not a fault, and it
+          //       must not be reported as one.
+          //   (b) the query genuinely failed: missing table before sql/005, permissions,
+          //       connection loss. That is worth an ERROR.
+          //
+          // Either way the maps stay empty and every channel falls back to the legacy
+          // token (the pre-multi-bot behaviour, safe by construction), and the next
+          // identity decision tries again — a failed load is never cached as final.
+          if (isLazyPoolNotReady(error)) {
+            if (!warnedBindingsNotReady) {
+              warnedBindingsNotReady = true;
+              console.warn('[discord] channel-to-bot bindings not loaded yet: database pool not created (will retry before the next identity decision)');
+            }
+            return;
+          }
           console.warn('[discord] could not load channel-to-bot bindings: ' + String(error?.message || error));
         } finally {
           bindingsLoadInFlight = null;
