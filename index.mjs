@@ -20,6 +20,7 @@ import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs'
 import { registerDiscordTools } from './discord-tools.mjs';
 import { registerBindingTools } from './channel-bindings.mjs';
 import { registerChannelCommands } from './channel-commands.mjs';
+import { transcribeAttachment } from './transcribe.mjs';
 import { isLazyPoolNotReady } from './db-not-ready.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
@@ -932,7 +933,29 @@ export function setup(provide) {
     // claim-to-write gap (milliseconds) without making a lost message wait forever.
     const CLAIM_GRACE_SECONDS = 120;
 
+    // Voice messages become text only when a transcriber command is configured
+    // (KIKX_DISCORD_TRANSCRIBE_COMMAND). Unset is a supported state: the attachment line with
+    // its URL still reaches the agent, exactly as before, and nothing is attempted. Config is
+    // read lazily because this setup callback is not async, and cached because a per-message
+    // config read would be one query per attachment for no benefit.
+    let transcribeCommand;
+    let transcribeCommandLoaded = false;
+    let transcribeAudio = async (attachment) => {
+      if (!transcribeCommandLoaded) {
+        transcribeCommandLoaded = true;
+        try {
+          let configured = await readConfig('KIKX_DISCORD_TRANSCRIBE_COMMAND');
+          transcribeCommand = typeof configured === 'string' && configured.trim() ? configured.trim() : null;
+        } catch { transcribeCommand = null; }
+      }
+      if (!transcribeCommand) return { skipped: true };
+      return transcribeAttachment(attachment, { command: transcribeCommand });
+    };
+
     let inbound = new DiscordInboundRouter({
+      // Configured transcriber, or nothing. A failure here is reported in the frame by the
+      // router; it never prevents the message from being delivered.
+      transcribeAudio,
       findChannelSession: (channelID) => db().one(
         'SELECT session_id FROM discord_channel_session WHERE channel_id = $1',
         [channelID],

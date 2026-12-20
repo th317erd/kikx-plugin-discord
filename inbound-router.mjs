@@ -34,6 +34,8 @@ export const REPLY_HINT_MARKER = '[kikx:reply-hint]';
 // message text on it, and an inline escape is exactly what got mis-quoted twice.
 const NEWLINE = String.fromCharCode(10);
 
+import { audioAttachments, formatTranscript } from './transcribe.mjs';
+
 // ---------------------------------------------------------------------------
 // What a message CARRIES, not only what it says
 // ---------------------------------------------------------------------------
@@ -304,6 +306,26 @@ export class DiscordInboundRouter {
     let media = describeMessageMedia(data);
     if (!content && !media) return { handled: false, reason: 'empty_content_missing_intent' };
     if (media) content = content ? content + '\n' + media : media;
+
+    // A voice note is a message the agent cannot read: the attachment line names a file and
+    // gives a URL, and nothing in the frame is the speaker's words. When a transcriber is
+    // configured, replace that silence with text - and when it fails, say so beside the URL
+    // rather than dropping the message. Failure is never fatal here: the message is what
+    // matters, the transcript is the improvement.
+    if (typeof this.transcribeAudio === 'function') {
+      for (let attachment of audioAttachments(data)) {
+        let result;
+        try {
+          result = await this.transcribeAudio(attachment);
+        } catch (error) {
+          result = { ok: false, reason: error?.message || String(error) };
+        }
+        // `skipped` means no transcriber is configured: the attachment line stands alone,
+        // exactly as before this capability existed.
+        if (result?.skipped) continue;
+        if (result?.ok || result?.reason) content = content + '\n' + formatTranscript(attachment, result);
+      }
+    }
 
     let messageID = data.id;
     let channelID = data.channel_id || data.channel?.id || null;
