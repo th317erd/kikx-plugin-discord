@@ -20,7 +20,7 @@ import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs'
 import { registerDiscordTools } from './discord-tools.mjs';
 import { registerBindingTools } from './channel-bindings.mjs';
 import { registerChannelCommands } from './channel-commands.mjs';
-import { transcribeAttachment } from './transcribe.mjs';
+import { transcribeAttachment, transcribeViaUrl } from './transcribe.mjs';
 import { isLazyPoolNotReady } from './db-not-ready.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
@@ -938,18 +938,27 @@ export function setup(provide) {
     // its URL still reaches the agent, exactly as before, and nothing is attempted. Config is
     // read lazily because this setup callback is not async, and cached because a per-message
     // config read would be one query per attachment for no benefit.
+    // Two interchangeable back ends, because the plugin does not always share a filesystem with
+    // the transcriber: a command (same namespace) or a URL (container calling a host bridge).
+    // The URL wins when both are set, because that is the only one that works from a container.
     let transcribeCommand;
-    let transcribeCommandLoaded = false;
+    let transcribeUrl;
+    let transcribeConfigLoaded = false;
     let transcribeAudio = async (attachment) => {
-      if (!transcribeCommandLoaded) {
-        transcribeCommandLoaded = true;
-        try {
-          let configured = await readConfig('KIKX_DISCORD_TRANSCRIBE_COMMAND');
-          transcribeCommand = typeof configured === 'string' && configured.trim() ? configured.trim() : null;
-        } catch { transcribeCommand = null; }
+      if (!transcribeConfigLoaded) {
+        transcribeConfigLoaded = true;
+        let read = async (key) => {
+          try {
+            let value = await readConfig(key);
+            return typeof value === 'string' && value.trim() ? value.trim() : null;
+          } catch { return null; }
+        };
+        transcribeCommand = await read('KIKX_DISCORD_TRANSCRIBE_COMMAND');
+        transcribeUrl = await read('KIKX_DISCORD_TRANSCRIBE_URL');
       }
-      if (!transcribeCommand) return { skipped: true };
-      return transcribeAttachment(attachment, { command: transcribeCommand });
+      if (transcribeUrl) return transcribeViaUrl(attachment, { url: transcribeUrl });
+      if (transcribeCommand) return transcribeAttachment(attachment, { command: transcribeCommand });
+      return { skipped: true };
     };
 
     let inbound = new DiscordInboundRouter({

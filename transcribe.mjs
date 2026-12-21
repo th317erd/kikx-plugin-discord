@@ -120,6 +120,42 @@ export async function transcribeAttachment(attachment, { command, fetchImpl = gl
   }
 }
 
+// Container-friendly mode: POST the bytes to a host-side bridge and read {text}. A command that
+// lives on the host cannot be exec'd from inside the container, and mounting a socket is a
+// compose change; a URL is the smallest coupling that works from either side.
+export async function transcribeViaUrl(attachment, { url, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  if (!url) return { ok: false, reason: 'no transcriber url configured' };
+  if (typeof fetchImpl !== 'function') return { ok: false, reason: 'no fetch available' };
+  let source = typeof attachment?.url === 'string' && attachment.url.trim()
+    ? attachment.url.trim()
+    : (typeof attachment?.proxy_url === 'string' ? attachment.proxy_url.trim() : '');
+  if (!source) return { ok: false, reason: 'attachment has no url' };
+  let controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    let download = await fetchImpl(source, controller ? { signal: controller.signal } : {});
+    if (!download?.ok) return { ok: false, reason: `download failed with HTTP ${download?.status}` };
+    let audio = Buffer.from(await download.arrayBuffer());
+    if (audio.length > MAX_BYTES) return { ok: false, reason: `downloaded ${audio.length} bytes, over the limit` };
+    let response = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': typeof attachment?.content_type === 'string' ? attachment.content_type : 'audio/ogg' },
+      body: audio,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    let payload = null;
+    try { payload = await response.json(); } catch { payload = null; }
+    if (!response?.ok) return { ok: false, reason: payload?.reason || `bridge returned HTTP ${response?.status}` };
+    let text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+    if (!text) return { ok: false, reason: 'bridge returned no text' };
+    return { ok: true, text, ...(payload?.provider ? { provider: payload.provider } : {}) };
+  } catch (error) {
+    return { ok: false, reason: error?.name === 'AbortError' ? `bridge timed out after ${Math.round(timeoutMs / 1000)}s` : (error?.message || String(error)) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // The line that replaces a bare attachment reference once a transcript exists.
 export function formatTranscript(attachment, result) {
   let name = typeof attachment?.filename === 'string' && attachment.filename.trim()

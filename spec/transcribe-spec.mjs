@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import {
-  audioAttachments, formatTranscript, isAudioAttachment, runTranscriber, transcribeAttachment,
+  audioAttachments, formatTranscript, isAudioAttachment, runTranscriber, transcribeAttachment, transcribeViaUrl,
 } from '../transcribe.mjs';
 
 // A real Discord attachment always carries a CDN url; the fixture does too, because the
@@ -103,4 +103,45 @@ test('a hanging transcriber is killed rather than holding the inbound path', asy
   assert.equal(result.ok, false);
   assert.match(result.reason, /timed out/);
   assert.ok(elapsed < 5000, `should give up quickly, took ${elapsed}ms`);
+});
+
+
+// ---------------------------------------------------------------------------
+// Bridge mode: the container cannot exec a host command
+// ---------------------------------------------------------------------------
+// A command path works when the plugin shares a filesystem namespace with the transcriber. In a
+// container it does not, and mounting a socket is a compose change. A URL is the smallest
+// coupling that works from either side, so the plugin supports it - behind the same contract:
+// success yields a labelled transcript, failure yields a reason, and neither throws.
+
+test('bridge mode posts the bytes and returns the transcript', async () => {
+  let calls = [];
+  let fetchImpl = async (target, options = {}) => {
+    calls.push({ target, method: options.method || 'GET', bytes: options.body?.length });
+    if (!options.method) return { ok: true, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
+    return { ok: true, json: async () => ({ text: 'spoken words', provider: 'whisper' }) };
+  };
+  let result = await transcribeViaUrl(VOICE, { url: 'http://127.0.0.1:9111/transcribe', fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'spoken words');
+  assert.equal(calls.length, 2, 'one download, one post');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].bytes, 4, 'the audio bytes are what get posted');
+  assert.match(formatTranscript(VOICE, result), /machine transcription/);
+});
+
+test('bridge mode reports a bridge error instead of throwing', async () => {
+  let fetchImpl = async (target, options = {}) => {
+    if (!options.method) return { ok: true, arrayBuffer: async () => new Uint8Array([1]).buffer };
+    return { ok: false, status: 503, json: async () => ({ reason: 'no provider available' }) };
+  };
+  let result = await transcribeViaUrl(VOICE, { url: 'http://127.0.0.1:9111/transcribe', fetchImpl });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no provider available/);
+});
+
+test('bridge mode with no configured url is a skip, not a failure line', async () => {
+  let result = await transcribeViaUrl(VOICE, { url: null });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no transcriber url configured/);
 });
