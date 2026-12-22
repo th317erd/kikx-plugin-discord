@@ -966,9 +966,10 @@ export function setup(provide) {
       // Configured transcriber, or nothing. A failure here is reported in the frame by the
       // router; it never prevents the message from being delivered.
       transcribeAudio,
-      // bot_key comes back with the session so the router can tell whether THIS gateway's
-      // bot is the one bound to the channel - with several gateways live, two bots in one
-      // channel would otherwise both frame the same message.
+      // bot_key is still selected because the reply identity follows it, but it is NOT a
+      // routing gate: a channel binds to a session (owner, 2026-12-22). Duplicate deliveries
+      // from two live gateways are settled by the exclusive message claim, not by which bot
+      // happened to receive the event.
       findChannelSession: (channelID) => db().one(
         'SELECT session_id, bot_key FROM discord_channel_session WHERE channel_id = $1',
         [channelID],
@@ -1270,8 +1271,10 @@ export function setup(provide) {
             onDispatch: async (eventType, data) => {
               let result = await inbound.handle(eventType, data, { botKey: key });
               noteOutcome(eventType, result);
+              // 'duplicate' is expected and quiet here: it is the losing gateway of two that
+              // both received one message, which is exactly what the claim is for.
               if (!result.handled && result.reason !== 'not_a_message' && result.reason !== 'own_message'
-                && result.reason !== 'bot_author' && result.reason !== 'bound_to_other_bot')
+                && result.reason !== 'bot_author' && result.reason !== 'duplicate')
                 console.warn(`[discord] ${key}: not framed: ${result.reason}${result.channelID ? ` (channel ${result.channelID})` : ''}`);
             },
             log: (level, message) => console[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log'](`[discord] ${key}: ${message}`),

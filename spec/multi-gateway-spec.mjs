@@ -4,16 +4,18 @@
 // Several bots, several gateways, one message
 // =============================================================================
 // Once more than one bot is live, two of them can sit in the same channel and BOTH receive
-// the same Discord message over their own gateways. Without a guard that message is framed
-// twice, twice into a session, and answered twice - and the duplication is invisible in the
-// logs because each gateway's line looks perfectly normal.
+// the same Discord message over their own gateways. It must be framed exactly once.
 //
-// The binding is the arbiter: a channel bound to bot X is X's message, and a gateway for bot Y
-// must decline it. What must hold:
-//   1. With no gateway identity (single-gateway deployments), behaviour is unchanged.
-//   2. A gateway whose bot does not match the binding declines with a named reason.
-//   3. A matching gateway proceeds exactly as before.
-//   4. An unbound channel is not silently claimed by whichever gateway happens to win.
+// The owner's ruling (2026-12-22) is that a channel binds to a SESSION, not to a bot: the
+// session owns the conversation and the reply identity follows the session, so a gateway's
+// identity decides nothing about routing. The duplicate is settled by the exclusive claim that
+// already exists for other reasons - INSERT ... ON CONFLICT DO NOTHING - which means exactly one
+// gateway can win a given message no matter how many are listening.
+//
+// What must hold:
+//   1. Two gateways delivering the same message produce ONE frame.
+//   2. A gateway identity never changes which session a channel routes to.
+//   3. With no gateway identity, behaviour is unchanged.
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -33,33 +35,44 @@ function message(overrides = {}) {
   };
 }
 
-function buildRouter({ binding, framed = [], botKey = null } = {}) {
+function buildRouter({ binding, framed = [], claims = null } = {}) {
+  // claims: a shared Set lets two routers represent two gateways racing for one message.
   let router = new DiscordInboundRouter({
     findChannelSession: async () => binding,
-    claimMessage: async () => true,
+    claimMessage: async ({ messageID }) => {
+      if (!claims) return true;
+      if (claims.has(messageID)) return false;
+      claims.add(messageID);
+      return true;
+    },
     appendFrame: async (sessionID, input) => { framed.push({ sessionID, input }); return { ID: 'frame-1' }; },
     authorizeInbound: async () => ({ allowed: true }),
     botUserID: () => '1471348366305923102',
     log: () => {},
   });
-  return { router, framed, botKey };
+  return { router, framed };
 }
 
-test('a gateway whose bot does not own the channel declines it', async () => {
+test('two gateways delivering the same message produce exactly one frame', async () => {
+  let claims = new Set();
   let framed = [];
-  let { router, botKey } = buildRouter({ binding: { session_id: SESSION, bot_key: 'miri' }, framed });
-  let result = await router.handle('MESSAGE_CREATE', message(), { botKey: 'sans' });
-  assert.equal(result.handled, false);
-  assert.equal(result.reason, 'bound_to_other_bot');
-  assert.equal(framed.length, 0, 'the wrong bot must write nothing');
+  let binding = { session_id: SESSION, bot_key: 'miri' };
+  let a = buildRouter({ binding, framed, claims }).router;
+  let b = buildRouter({ binding, framed, claims }).router;
+  let first = await a.handle('MESSAGE_CREATE', message(), { botKey: 'miri' });
+  let second = await b.handle('MESSAGE_CREATE', message(), { botKey: 'sans' });
+  assert.equal(first.handled, true, `first gateway should frame, got ${first.reason}`);
+  assert.equal(second.handled, false);
+  assert.equal(second.reason, 'duplicate', 'the loser must be a duplicate, not a policy denial');
+  assert.equal(framed.length, 1, 'exactly one frame, no matter how many gateways are live');
 });
 
-test('the bound gateway proceeds normally', async () => {
+test('a gateway identity never changes which session the channel routes to', async () => {
   let framed = [];
-  let { router } = buildRouter({ binding: { session_id: SESSION, bot_key: 'sans' }, framed });
+  let binding = { session_id: SESSION, bot_key: 'miri' };
+  let { router } = buildRouter({ binding, framed });
   let result = await router.handle('MESSAGE_CREATE', message(), { botKey: 'sans' });
-  assert.equal(result.handled, true, `expected framing, got ${result.reason}`);
-  assert.equal(framed.length, 1);
+  assert.equal(result.handled, true, `routing is by session, not by bot: ${result.reason}`);
   assert.equal(framed[0].sessionID, SESSION);
 });
 
@@ -69,13 +82,4 @@ test('with no gateway identity, the single-gateway path is unchanged', async () 
   let result = await router.handle('MESSAGE_CREATE', message());
   assert.equal(result.handled, true, `expected framing, got ${result.reason}`);
   assert.equal(framed.length, 1);
-});
-
-test('a binding with no bot_key is not treated as a mismatch', async () => {
-  // Legacy rows predate the column being meaningful; refusing them would break every
-  // channel bound before multi-gateway support.
-  let framed = [];
-  let { router } = buildRouter({ binding: { session_id: SESSION, bot_key: null }, framed });
-  let result = await router.handle('MESSAGE_CREATE', message(), { botKey: 'sans' });
-  assert.equal(result.handled, true, `expected framing, got ${result.reason}`);
 });
