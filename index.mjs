@@ -1241,6 +1241,11 @@ export function setup(provide) {
         if (!match || typeof value !== 'string' || !value.trim()) continue;
         let key = match[1].toLowerCase();
         if (key === LEGACY_BOT_KEY) continue;
+        // A second IDENTIFY on the SAME token evicts the first session - Discord answers with
+        // 4000 and the instance thrashes reconnecting. When the fleet map names the default
+        // bot too (KIKX_DISCORD_BOTS_MIRI_TOKEN holding the same token as the legacy variable),
+        // that is one bot, not two.
+        if (value.trim() === token.trim()) continue;
         extraBots.push({ key, token: value.trim() });
       }
 
