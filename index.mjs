@@ -826,6 +826,7 @@ export function setup(provide) {
     // onInit is what makes gateway.mjs reachable from the plugin rather than a module
     // only its own spec imports.
     let gateway = null;
+    let extraGateways = [];
 
     // The gateway reports through console.warn and nothing else can see it, so
     // "is the bot connected, and why did my message not appear?" was answerable only
@@ -965,8 +966,11 @@ export function setup(provide) {
       // Configured transcriber, or nothing. A failure here is reported in the frame by the
       // router; it never prevents the message from being delivered.
       transcribeAudio,
+      // bot_key comes back with the session so the router can tell whether THIS gateway's
+      // bot is the one bound to the channel - with several gateways live, two bots in one
+      // channel would otherwise both frame the same message.
       findChannelSession: (channelID) => db().one(
-        'SELECT session_id FROM discord_channel_session WHERE channel_id = $1',
+        'SELECT session_id, bot_key FROM discord_channel_session WHERE channel_id = $1',
         [channelID],
       ),
       bindChannelSession: ({ channelID, sessionID }) => db().query(
@@ -1225,11 +1229,25 @@ export function setup(provide) {
         return;
       }
 
+      // ONE GATEWAY PER CONFIGURED BOT. Discord delivers a message only to the app whose
+      // bot is reading it, so a fleet of bots needs a fleet of gateways: the single-token
+      // transport could send as Sans but never receive as Sans, which is why #sans was
+      // silent. Extra tokens come from KIKX_DISCORD_BOTS_<KEY>_TOKEN; the legacy token
+      // stays the default identity and keeps this instance's health reporting unchanged.
+      let extraBots = [];
+      for (let [name, value] of Object.entries(process.env)) {
+        let match = /^KIKX_DISCORD_BOTS_([A-Z0-9_]+)_TOKEN$/.exec(name);
+        if (!match || typeof value !== 'string' || !value.trim()) continue;
+        let key = match[1].toLowerCase();
+        if (key === LEGACY_BOT_KEY) continue;
+        extraBots.push({ key, token: value.trim() });
+      }
+
       gateway = new DiscordGateway({
         token,
         intents: DEFAULT_INTENTS,
         onDispatch: async (eventType, data) => {
-          let result = await inbound.handle(eventType, data);
+          let result = await inbound.handle(eventType, data, { botKey: LEGACY_BOT_KEY });
           noteOutcome(eventType, result);
           // Everything the router declines to frame is worth one line, except the
           // high-frequency cases: silence there would hide a missing intent.
@@ -1240,6 +1258,30 @@ export function setup(provide) {
       });
 
       await gateway.start();
+
+      // The additional gateways are started after the default one and are deliberately NOT
+      // awaited: a bot whose token is wrong must not delay the identity that already works.
+      // Each failure is named with its key so the operator knows which bot to fix.
+      for (let { key, token: botToken } of extraBots) {
+        try {
+          let extra = new DiscordGateway({
+            token: botToken,
+            intents: DEFAULT_INTENTS,
+            onDispatch: async (eventType, data) => {
+              let result = await inbound.handle(eventType, data, { botKey: key });
+              noteOutcome(eventType, result);
+              if (!result.handled && result.reason !== 'not_a_message' && result.reason !== 'own_message'
+                && result.reason !== 'bot_author' && result.reason !== 'bound_to_other_bot')
+                console.warn(`[discord] ${key}: not framed: ${result.reason}${result.channelID ? ` (channel ${result.channelID})` : ''}`);
+            },
+            log: (level, message) => console[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log'](`[discord] ${key}: ${message}`),
+          });
+          extraGateways.push({ key, gateway: extra });
+          await extra.start();
+        } catch (error) {
+          console.warn(`[discord] ${key}: gateway failed to start: ${String(error?.message || error)}`);
+        }
+      }
     }
 
     mountHttp(async ({ request, response, rawBody, json, subPath, context, identity }) => {
@@ -1562,6 +1604,10 @@ export function setup(provide) {
         // dialling Discord for a plugin that has been unloaded.
         if (gateway) gateway.stop();
         gateway = null;
+        // The extra gateways own their own reconnect timers too: a plugin that has been
+        // unloaded must not keep dialling Discord as five different bots.
+        for (let entry of extraGateways) { try { entry.gateway.stop(); } catch { /* already gone */ } }
+        extraGateways = [];
         // A re-armed typing window would otherwise keep posting to Discord for the
         // life of the process, for a plugin that has been unloaded.
         typingIndicator.stopAll();

@@ -266,7 +266,7 @@ export class DiscordInboundRouter {
 
   // Route one dispatch event. Returns a result object describing what happened, which
   // is what the tests assert on — a boolean would lose the reason.
-  async handle(eventType, data) {
+  async handle(eventType, data, options = {}) {
     // MESSAGE_UPDATE is a real event with a real handler. Until this branch existed the
     // router answered 'not_a_message' for it, so over the gateway an edit was silently
     // dropped, and the inline copy of edit handling in the HTTP path was not only a
@@ -372,6 +372,14 @@ export class DiscordInboundRouter {
     }
 
     let binding = await this.findChannelSession(channelID);
+
+    // Which bot's gateway delivered this? With more than one gateway live, two bots can sit
+    // in the same channel and both receive the same message - so the BINDING decides which one
+    // frames it, and a mismatch is a silent duplicate waiting to happen. `botKey` is the
+    // gateway's identity key; a channel bound to a different bot is not this gateway's message.
+    let gatewayBotKey = options && typeof options.botKey === 'string' ? options.botKey : null;
+    if (gatewayBotKey && binding && binding.bot_key && binding.bot_key !== gatewayBotKey)
+      return { handled: false, reason: 'bound_to_other_bot', channelID, botKey: gatewayBotKey };
     if (!binding && this.autoBindChannelID && this.autoBindSessionID && channelID === this.autoBindChannelID) {
       await this.bindChannelSession({ channelID, sessionID: this.autoBindSessionID });
       binding = { session_id: this.autoBindSessionID };
