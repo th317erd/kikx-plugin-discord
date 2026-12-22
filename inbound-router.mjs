@@ -128,6 +128,14 @@ export class DiscordInboundRouter {
   //   appendFrame         async (sessionID, input) => frame   (waking, typed)
   //   log                 (level, message) => void
   //   botUserID           () => string | null   — read lazily; READY arrives after start
+  //   botUserIDFor        (botKey) => string | null  (optional)
+  //     The identity of the gateway that DELIVERED this event, resolved per call.
+  //     botUserID above answers with the default bot's id, which on Sans's gateway is a
+  //     stranger's: own-message suppression then works only through `author.bot`, a flag
+  //     that silences EVERY bot. With this supplied, a gateway suppresses its own words
+  //     and no one else's.
+  //   legacyBotKey        string  (default 'default')
+  //     The bot_key recorded when an auto-bind happens with no gateway identity.
   //   autoBindChannelID   string | null — optional channel to bind to `autoBindSessionID`
   //   ensureSessionRecipient async ({ sessionID, channelID }) => void  (optional)
   //     Called once a channel has resolved to a session and before the frame is
@@ -167,6 +175,10 @@ export class DiscordInboundRouter {
     this.ensureSessionRecipient = options.ensureSessionRecipient || null;
     this.log = options.log || (() => {});
     this.botUserID = options.botUserID || (() => null);
+    // Per-gateway identity. Optional so every existing caller keeps working: absent, the
+    // instance-wide botUserID is used exactly as before.
+    this.botUserIDFor = options.botUserIDFor || null;
+    this.legacyBotKey = options.legacyBotKey || 'default';
     // Required, not optional. A router that silently skips authorization when none is
     // supplied is an injection path that passes every test that does not look for it.
     this.authorizeInbound = options.authorizeInbound;
@@ -184,13 +196,22 @@ export class DiscordInboundRouter {
   }
 
 
+  // Which identity is "me" for this delivery? The delivering gateway's, when the host can
+  // tell us; otherwise the instance-wide default. One resolver for every path, because an
+  // identity resolved in handle() but not handleEdit() lets a bot edit its own frame.
+  botIdentity(botKey) {
+    if (typeof this.botUserIDFor === 'function' && botKey)
+      return this.botUserIDFor(botKey) || null;
+    return this.botUserID();
+  }
+
   // An edit never creates a frame and never rewrites the text the bot first read: it
   // appends to that frame's content and keeps the original. Edits do not wake the
   // session - the bot sees the change in its context when it next runs.
-  async handleEdit(data) {
+  async handleEdit(data, options = {}) {
     if (!data || typeof data !== 'object') return { handled: false, reason: 'no_payload' };
 
-    let botID = this.botUserID();
+    let botID = this.botIdentity(options.botKey);
     let author = data.author || data.member?.user || data.user || null;
     if (botID && author?.id === botID) return { handled: false, reason: 'own_message' };
     if (author?.bot === true) return { handled: false, reason: 'bot_author' };
@@ -289,13 +310,13 @@ export class DiscordInboundRouter {
     // router answered 'not_a_message' for it, so over the gateway an edit was silently
     // dropped, and the inline copy of edit handling in the HTTP path was not only a
     // second implementation but never consulted the authorization gate.
-    if (eventType === 'MESSAGE_UPDATE') return this.handleEdit(data);
+    if (eventType === 'MESSAGE_UPDATE') return this.handleEdit(data, options);
     if (eventType !== 'MESSAGE_CREATE') return { handled: false, reason: 'not_a_message' };
     if (!data || typeof data !== 'object') return { handled: false, reason: 'no_payload' };
 
     // A bot's own messages come back over the gateway. Framing them would make every
     // reply an input, which is an infinite loop with extra steps.
-    let botID = this.botUserID();
+    let botID = this.botIdentity(options.botKey);
     if (botID && data.author && data.author.id === botID)
       return { handled: false, reason: 'own_message' };
     if (data.author && data.author.bot === true)
@@ -405,7 +426,16 @@ export class DiscordInboundRouter {
     // Gating on bot_key instead would have been a second, weaker arbiter and would have stopped
     // a session's other bots from ever delivering to it.
     if (!binding && this.autoBindChannelID && this.autoBindSessionID && channelID === this.autoBindChannelID) {
-      await this.bindChannelSession({ channelID, sessionID: this.autoBindSessionID });
+      // The receiving identity is written WITH the binding. Without it the row lands as
+      // bot_key='default' and every reply in an auto-bound channel goes out as the legacy
+      // bot, whichever bot actually heard the message. ON CONFLICT DO NOTHING stays in the
+      // host's statement: auto-bind only ever runs for an UNBOUND channel, so it can never
+      // overwrite an operator's decision.
+      await this.bindChannelSession({
+        channelID,
+        sessionID: this.autoBindSessionID,
+        botKey: options.botKey || this.legacyBotKey,
+      });
       binding = { session_id: this.autoBindSessionID };
       this.log('info', `discord: auto-bound channel ${channelID} to session ${this.autoBindSessionID}`);
     }

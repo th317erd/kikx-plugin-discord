@@ -19,11 +19,18 @@ import { DiscordInboundRouter, REPLY_HINT_MARKER } from './inbound-router.mjs';
 import { DISCORD_MESSAGE_LIMIT, splitDiscordMessage } from './message-split.mjs';
 import { registerDiscordTools } from './discord-tools.mjs';
 import { registerBindingTools } from './channel-bindings.mjs';
-import { registerChannelCommands } from './channel-commands.mjs';
+import { registerChannelCommands, createDiscordCommandDispatcher } from './channel-commands.mjs';
 import { transcribeAttachment, transcribeViaUrl } from './transcribe.mjs';
 import { isLazyPoolNotReady } from './db-not-ready.mjs';
 import { createTypingIndicator } from './typing.mjs';
 import { createThinkingAdapter } from './thinking.mjs';
+import {
+  discoverBots,
+  describeBot,
+  summarizeFleet,
+  BOT_STATE,
+  LEGACY_BOT_KEY as REGISTRY_LEGACY_BOT_KEY,
+} from './bots.mjs';
 
 export const pluginName = 'discord';
 
@@ -826,7 +833,14 @@ export function setup(provide) {
     // onInit is what makes gateway.mjs reachable from the plugin rather than a module
     // only its own spec imports.
     let gateway = null;
-    let extraGateways = [];
+    // Fleet state, keyed by bot. A Map rather than an array because EVERY lookup is by
+    // key: /health naming a dead bot, the router asking whether a delivery is this bot's
+    // own message, and shutdown. An array indexed by arrival order cannot answer any of
+    // those without a scan.
+    let extraGateways = new Map();
+    // The discovery result: every declared bot, including the ones that could not be
+    // started, so a bot that is configured and a bot that is running never look alike.
+    let fleet = { bots: [], warnings: [], declared: [], scanned: [] };
 
     // The gateway reports through console.warn and nothing else can see it, so
     // "is the bot connected, and why did my message not appear?" was answerable only
@@ -860,6 +874,45 @@ export function setup(provide) {
       if (observed.recentOutcomes.length > 20) observed.recentOutcomes.shift();
     }
 
+    // ---------------------------------------------------------------------------
+    // ONE delivery path, for every gateway
+    // ---------------------------------------------------------------------------
+    // Both the default gateway and every fleet gateway deliver through this, so a command
+    // typed in Discord is recognised identically no matter which bot received it - and a
+    // plain message is framed identically too.
+    //
+    // A leading-slash line is handed straight to the tool that owns the authority check
+    // (discord:bind_channel and friends) and is NOT framed as a user message: a command is
+    // an instruction to the transport, not something the agent should read as conversation.
+    // Core never parses it either way - its slash router is registered for UserMessage and
+    // AgentMessage frames only, while this transport writes DiscordFrame - so without this
+    // the command was silently framed as chatter.
+    let dispatchCommand = createDiscordCommandDispatcher({
+      getTool: (name) => (typeof registry?.getTool === 'function' ? registry.getTool(name) : null),
+      send: async ({ actor, channel, content }) => {
+        let ToolClass = typeof registry?.getTool === 'function' ? registry.getTool('discord:send') : null;
+        if (!ToolClass) return { sent: false, reason: 'discord:send is not registered' };
+        return await new ToolClass({}).execute({ actor, channel, content });
+      },
+    });
+
+    async function handleDelivery(eventType, data, botKey) {
+      // Only message-shaped events can carry a command line.
+      let text = typeof data?.content === 'string' ? data.content
+        : typeof data?.data?.content === 'string' ? data.data.content : '';
+      if (eventType === 'MESSAGE_CREATE' && text) {
+        let author = data.author || data.member?.user || data.user || null;
+        let command = await dispatchCommand({ text, actorID: author?.id ?? null, channelID: data.channel_id ?? null });
+        if (command.handled) {
+          noteOutcome(eventType, { handled: true, reason: 'command', channelID: data.channel_id, actorID: author?.id ?? null, detail: command.command });
+          return { ...command, reason: 'command', channelID: data.channel_id ?? null, actorID: author?.id ?? null };
+        }
+      }
+      let result = await inbound.handle(eventType, data, { botKey });
+      noteOutcome(eventType, result);
+      return result;
+    }
+
     function gatewaySnapshot() {
       let status = typeof gateway?.status === 'function' ? gateway.status() : null;
       return {
@@ -873,7 +926,25 @@ export function setup(provide) {
         recentOutcomes: observed.recentOutcomes.slice(-10),
         inboundChannelID: inbound.autoBindChannelID,
         inboundSessionID: inbound.autoBindSessionID,
+        // The fleet, live. `default` participates: it is one identity among the others, and
+        // /health's single-identity fields stay exactly as they were for deploy.sh.
+        bots: fleetEntries(),
       };
+    }
+
+    // One entry per DECLARED bot, joined with whatever gateway is live for it. A bot that
+    // is configured but has no gateway still appears - that absence is the report.
+    function fleetEntries() {
+      let entries = [];
+      // The default identity first, so `bots[0].key === 'default'` is stable.
+      let legacyLive = gateway;
+      entries.push(describeBot({ key: LEGACY_BOT_KEY, source: 'legacy', state: BOT_STATE.ACTIVE, note: null },
+        legacyLive && typeof legacyLive.status === 'function' ? legacyLive : null));
+      for (let bot of fleet.bots) {
+        let live = extraGateways.get(bot.key);
+        entries.push(describeBot(bot, live?.gateway ?? null));
+      }
+      return entries;
     }
 
     // The frame type this transport writes into a session.
@@ -974,9 +1045,15 @@ export function setup(provide) {
         'SELECT session_id, bot_key FROM discord_channel_session WHERE channel_id = $1',
         [channelID],
       ),
-      bindChannelSession: ({ channelID, sessionID }) => db().query(
-        'INSERT INTO discord_channel_session (channel_id, session_id) VALUES ($1,$2) ON CONFLICT (channel_id) DO NOTHING',
-        [channelID, sessionID],
+      // bot_key is written WITH the row. Without it an auto-bound channel landed as
+      // 'default' and every reply there went out as the legacy bot, whichever bot actually
+      // heard the message (channel-bindings.mjs:125 writes it; this path did not).
+      // ON CONFLICT DO NOTHING stays: auto-bind only runs for an unbound channel, and an
+      // existing row is an operator's decision, never overwritten by whichever gateway
+      // happened to speak first.
+      bindChannelSession: ({ channelID, sessionID, botKey }) => db().query(
+        'INSERT INTO discord_channel_session (channel_id, session_id, bot_key) VALUES ($1,$2,$3) ON CONFLICT (channel_id) DO NOTHING',
+        [channelID, sessionID, botKey || LEGACY_BOT_KEY],
       ),
       // Fills in the row claimMessage() reserved. The WHERE guard is the point: a row
       // whose frame_id is still NULL is an unfilled claim and may be completed, while a
@@ -1082,6 +1159,17 @@ export function setup(provide) {
       ),
       log: (level, message) => console[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log'](`[discord] ${message}`),
       botUserID: () => gateway?.status?.().userId || gateway?.userId || null,
+      // Per-gateway identity: the id of the bot whose gateway DELIVERED this event. The
+      // instance-wide botUserID above is the default bot, so on Sans's gateway the
+      // own-message check could never fire and only the blanket author.bot flag stopped a
+      // loop. Absent for 'default' on purpose - there the instance-wide id IS correct.
+      botUserIDFor: (botKey) => {
+        if (!botKey || botKey === LEGACY_BOT_KEY)
+          return gateway?.status?.().userId || gateway?.userId || null;
+        let entry = extraGateways.get(botKey);
+        return entry?.gateway?.status?.()?.userId || null;
+      },
+      legacyBotKey: LEGACY_BOT_KEY,
       // Deny by default, from the same authority table the send path uses. A Discord
       // user is a distinct actor from any Kikx user, so it is namespaced rather than
       // mapped onto one: no Discord id can ever collide with a Kikx user id.
@@ -1235,26 +1323,34 @@ export function setup(provide) {
       // transport could send as Sans but never receive as Sans, which is why #sans was
       // silent. Extra tokens come from KIKX_DISCORD_BOTS_<KEY>_TOKEN; the legacy token
       // stays the default identity and keeps this instance's health reporting unchanged.
-      let extraBots = [];
-      for (let [name, value] of Object.entries(process.env)) {
-        let match = /^KIKX_DISCORD_BOTS_([A-Z0-9_]+)_TOKEN$/.exec(name);
-        if (!match || typeof value !== 'string' || !value.trim()) continue;
-        let key = match[1].toLowerCase();
-        if (key === LEGACY_BOT_KEY) continue;
-        // A second IDENTIFY on the SAME token evicts the first session - Discord answers with
-        // 4000 and the instance thrashes reconnecting. When the fleet map names the default
-        // bot too (KIKX_DISCORD_BOTS_MIRI_TOKEN holding the same token as the legacy variable),
-        // that is one bot, not two.
-        if (value.trim() === token.trim()) continue;
-        extraBots.push({ key, token: value.trim() });
-      }
+      // ONE GATEWAY PER DECLARED BOT, discovered through the ConfigStore.
+      //
+      // This used to be a process.env scan, and that scan disagreed with the send path:
+      // discord:send resolved a bot token with readConfig (index.mjs:232) while this loop
+      // could only see tokens that happened to be environment variables. A token supplied by
+      // the JSON env document or any additionalSources layer therefore produced a bot that
+      // answered when addressed from Kikx and never heard a word in Discord - the reported
+      // "Sans won't respond" symptom, with no error on any surface. bots.mjs reads every
+      // token through readConfig and keeps the env scan only as a WARNED union source for
+      // names, because the process-env provider cannot enumerate its own keys.
+      //
+      // Every declared bot is kept in `fleet`, including the ones that cannot start, so a
+      // bot that is configured and a bot that is running never look the same on any surface.
+      fleet = await discoverBots({
+        readConfig,
+        legacyToken: token,
+        log: (level, message) => console[level === 'error' ? 'error' : 'warn'](`[discord] ${message}`),
+      });
+
+      let startable = fleet.bots.filter((bot) => bot.state === BOT_STATE.ACTIVE);
+      if (fleet.bots.length > 0)
+        console.log(`[discord] fleet: ${fleet.bots.map((bot) => `${bot.key}=${bot.state}`).join(' ')}`);
 
       gateway = new DiscordGateway({
         token,
         intents: DEFAULT_INTENTS,
         onDispatch: async (eventType, data) => {
-          let result = await inbound.handle(eventType, data, { botKey: LEGACY_BOT_KEY });
-          noteOutcome(eventType, result);
+          let result = await handleDelivery(eventType, data, LEGACY_BOT_KEY);
           // Everything the router declines to frame is worth one line, except the
           // high-frequency cases: silence there would hide a missing intent.
           if (!result.handled && result.reason !== 'not_a_message' && result.reason !== 'own_message')
@@ -1268,14 +1364,21 @@ export function setup(provide) {
       // The additional gateways are started after the default one and are deliberately NOT
       // awaited: a bot whose token is wrong must not delay the identity that already works.
       // Each failure is named with its key so the operator knows which bot to fix.
-      for (let { key, token: botToken } of extraBots) {
+      // The additional gateways are started after the default one and are deliberately NOT
+      // awaited: a bot whose token is wrong must not delay the identity that already works.
+      // Each failure is named with its key so the operator knows which bot to fix.
+      for (let bot of startable) {
+        let key = bot.key;
+        let botToken = bot.token;
         try {
           let extra = new DiscordGateway({
             token: botToken,
             intents: DEFAULT_INTENTS,
             onDispatch: async (eventType, data) => {
-              let result = await inbound.handle(eventType, data, { botKey: key });
-              noteOutcome(eventType, result);
+              // The receiving identity rides along, so this gateway's own-message
+              // suppression is by identity rather than by the author.bot flag every bot
+              // carries (index.mjs botUserID is wired per gateway below).
+              let result = await handleDelivery(eventType, data, key);
               // 'duplicate' is expected and quiet here: it is the losing gateway of two that
               // both received one message, which is exactly what the claim is for.
               if (!result.handled && result.reason !== 'not_a_message' && result.reason !== 'own_message'
@@ -1284,7 +1387,7 @@ export function setup(provide) {
             },
             log: (level, message) => console[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log'](`[discord] ${key}: ${message}`),
           });
-          extraGateways.push({ key, gateway: extra });
+          extraGateways.set(key, { key, gateway: extra, startedAt: Date.now() });
           await extra.start();
         } catch (error) {
           console.warn(`[discord] ${key}: gateway failed to start: ${String(error?.message || error)}`);
@@ -1305,6 +1408,7 @@ export function setup(provide) {
       // of reporting full success (3098 ran 5h token-less with one buried log line).
       if (request.method === 'GET' && subPath === '/health') {
         let snap = gatewaySnapshot();
+        let fleetSummary = summarizeFleet(snap.bots);
         let state = 'down';
         if (snap.connected === true) state = 'ready';
         else if (!snap.tokenPresent) state = 'no-token';
@@ -1331,6 +1435,17 @@ export function setup(provide) {
           startedAt: snap.startedAt,
           lastDispatchAt: snap.lastDispatchAt,
           lastError: snap.gateway?.fatal ?? null,
+          // --- the fleet -------------------------------------------------------
+          // `gatewayState` above is the DEFAULT identity and its contract is unchanged, so
+          // deploy.sh keeps asserting exactly what it asserted before. These fields answer the
+          // question it could not: is every bot I configured actually listening? A dead Sans
+          // gateway used to leave this route saying `ready`, because it reported one identity
+          // and Sans was never one of them. Keys and states only - never a token, never a
+          // channel, never who spoke.
+          botsState: fleetSummary.state,
+          botsReady: fleetSummary.ready,
+          botsBroken: fleetSummary.broken,
+          bots: snap.bots,
           at: new Date().toISOString(),
         }));
         return;
@@ -1463,7 +1578,10 @@ export function setup(provide) {
         // The interaction id is unique per invocation, so it stands in for a message id
         // and dedupe, recordFrame and the edit mapping keep working unchanged.
         await refreshInboundConfig();
-        let routed = await inbound.handle('MESSAGE_CREATE', payload);
+        // Through the SAME delivery path the gateways use. Before this, a slash command
+      // arriving here went straight into the message router and was dropped as
+      // 'empty_content_missing_intent' - the interaction half of the same defect.
+      let routed = await handleDelivery('MESSAGE_CREATE', payload, LEGACY_BOT_KEY);
 
         let reply;
         if (routed.handled)
@@ -1504,7 +1622,7 @@ export function setup(provide) {
       // one definition. The inline copy that used to live here was a second
       // implementation, and it never consulted the gate at all.
       if (payload?.t === 'MESSAGE_UPDATE') {
-        let edited = await inbound.handle('MESSAGE_UPDATE', payload);
+        let edited = await handleDelivery('MESSAGE_UPDATE', payload, LEGACY_BOT_KEY);
         if (edited.handled) {
           response.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' });
           response.end(JSON.stringify({ ok: true, updated: edited.frameID, edit: edited.edits }));
@@ -1562,6 +1680,10 @@ export function setup(provide) {
     // Returned as an object, not a function: loadPlugins treats a returned function as a
     // teardown and would silently skip onInit and onShutdown.
     return {
+      // The single delivery door: every gateway, the /interactions route and any future
+      // transport all deliver here, so command handling, authorization, the claim and the
+      // framing decision have exactly one definition.
+      deliverEvent: (eventType, data, botKey) => handleDelivery(eventType, data, botKey ?? LEGACY_BOT_KEY),
       async onInit() {
         // Migration pool FIRST, then bindings: loadChannelBindings dereferences the
         // pool migrations create lazily, so an un-awaited first load fires the
@@ -1614,8 +1736,9 @@ export function setup(provide) {
         gateway = null;
         // The extra gateways own their own reconnect timers too: a plugin that has been
         // unloaded must not keep dialling Discord as five different bots.
-        for (let entry of extraGateways) { try { entry.gateway.stop(); } catch { /* already gone */ } }
-        extraGateways = [];
+        for (let entry of extraGateways.values()) { try { entry.gateway.stop(); } catch { /* already gone */ } }
+        extraGateways = new Map();
+        fleet = { bots: [], warnings: [], declared: [], scanned: [] };
         // A re-armed typing window would otherwise keep posting to Discord for the
         // life of the process, for a plugin that has been unloaded.
         typingIndicator.stopAll();

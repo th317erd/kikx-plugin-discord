@@ -35,10 +35,11 @@ function message(overrides = {}) {
   };
 }
 
-function buildRouter({ binding, framed = [], claims = null } = {}) {
+function buildRouter({ binding, framed = [], claims = null, onBind = null } = {}) {
   // claims: a shared Set lets two routers represent two gateways racing for one message.
   let router = new DiscordInboundRouter({
     findChannelSession: async () => binding,
+    bindChannelSession: async () => { if (onBind) onBind(); },
     claimMessage: async ({ messageID }) => {
       if (!claims) return true;
       if (claims.has(messageID)) return false;
@@ -82,4 +83,49 @@ test('with no gateway identity, the single-gateway path is unchanged', async () 
   let result = await router.handle('MESSAGE_CREATE', message());
   assert.equal(result.handled, true, `expected framing, got ${result.reason}`);
   assert.equal(framed.length, 1);
+});
+
+// -----------------------------------------------------------------------------
+// Added with the multi-gateway work (db7f723+): the arbitration above is unchanged;
+// these only pin the two facts th317erd's report was actually about.
+// -----------------------------------------------------------------------------
+
+test('the receiving gateway cannot change the channel\'s answer identity', async () => {
+  // The session owns the conversation; bot_key on the binding is the answer identity, and the
+  // binding is written by the OPERATOR. So a message delivered by Miri's gateway in a channel
+  // bound to Sans must (a) still route to the bound session and (b) leave the binding's
+  // bot_key untouched - the receiving gateway is not allowed to rewrite who answers.
+  //
+  // This is deliberately not asserted against router output: the router never returns a reply
+  // identity, and inventing one just to assert it would be a test of my own invention rather
+  // than of the system. What is observable is the binding that findChannelSession produced,
+  // which is exactly what the send path (tokenForChannel) reads.
+  let binding = { session_id: SESSION, bot_key: 'sans' };
+  let bindCalls = 0;
+  let { router } = buildRouter({ binding, framed: [], onBind: () => { bindCalls += 1; } });
+  let result = await router.handle('MESSAGE_CREATE', message(), { botKey: 'miri' });
+
+  assert.equal(result.handled, true, `routing is by session: ${result.reason}`);
+  assert.equal(result.sessionID, SESSION, 'the frame lands in the bound session');
+  assert.equal(binding.bot_key, 'sans', 'the answer identity is the binding\'s, unchanged by the receipt');
+  assert.equal(bindCalls, 0, 'an existing binding must not be re-written by the receiving gateway');
+});
+
+test('two bots in one channel produce ONE frame, and the loser is quiet', async () => {
+  // Re-asserted at the owner's request because it is the property that makes a fleet safe:
+  // the claim, not the bot identity, decides who frames.
+  let claims = new Set();
+  let framed = [];
+  let binding = { session_id: SESSION, bot_key: 'sans' };
+  let sans = buildRouter({ binding, framed, claims }).router;
+  let miri = buildRouter({ binding, framed, claims }).router;
+
+  let first = await sans.handle('MESSAGE_CREATE', message({ id: '1584933745859891300' }), { botKey: 'sans' });
+  let second = await miri.handle('MESSAGE_CREATE', message({ id: '1584933745859891300' }), { botKey: 'miri' });
+
+  assert.equal(first.handled, true);
+  assert.equal(second.handled, false);
+  assert.equal(second.reason, 'duplicate');
+  assert.equal(framed.length, 1, 'one message, one frame, no matter how many bots are listening');
+  assert.equal(framed[0].sessionID, SESSION);
 });

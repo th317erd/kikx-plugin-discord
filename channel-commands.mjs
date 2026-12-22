@@ -76,6 +76,148 @@ function describeBinding(binding) {
   return `${binding.channel} -> ${binding.session} (${binding.bot})`;
 }
 
+// =============================================================================
+// The same capability, reachable from a line typed IN Discord
+// =============================================================================
+// These commands were composer-only, for three reasons that all live here:
+//
+//   * the core slash parser is registered for UserMessage/AgentMessage frames only, so a
+//     DiscordFrame never reaches the command registry at all;
+//   * the inbound frame text carries a `[discord:<author>] ` prefix, so it does not start
+//     with '/';
+//   * normalizeCommandName lowercases and strips the slash but does NOT map '_' to '-',
+//     so the owner's own spelling `/discord_bind` matched nothing even where it was parsed.
+//
+// The fix is deliberately split: the aliases below make the underscore spelling resolve
+// anywhere commands ARE parsed, and the dispatcher lets the TRANSPORT hand a slash line
+// straight to the tool before framing it. Neither duplicates a rule - authority, reload,
+// read-back and the adoption guard all stay in the tools.
+//
+// One parser, in this file, so the composer face and the Discord face cannot drift.
+
+// Only these three are ours. A slash line this plugin does not own must fall through to
+// normal framing: silently eating '/help' would be worse than not supporting commands.
+const DISCORD_COMMANDS = new Set(['discord-bind', 'discord-unbind', 'discord-bindings']);
+
+// The author prefix the inbound router writes, e.g. "[discord:wyatt] ".
+const FRAME_PREFIX = /^\[discord:[^\]]*\]\s*/;
+
+export function parseDiscordCommandLine(text) {
+  if (typeof text !== 'string') return null;
+  let body = text.replace(FRAME_PREFIX, '').trim();
+  if (!body.startsWith('/')) return null;
+
+  let match = /^\/([A-Za-z][A-Za-z0-9:_-]*)([\s\S]*)$/.exec(body);
+  if (!match) return null;
+
+  let raw = match[1].toLowerCase();
+  // Accept the owner's underscore spelling and the registered hyphenated one.
+  let command = raw.replace(/_/g, '-');
+  if (!DISCORD_COMMANDS.has(command)) return null;
+
+  let args = (match[2] || '').trim().match(/"[^"]*"|\S+/g)?.map((token) => token.replace(/^"|"$/g, '')) ?? [];
+  return { command, args, raw };
+}
+
+// Human-facing text for each tool result. Kept beside the parser so both faces of the same
+// capability report identically.
+function formatBindResult(result) {
+  if (!result?.bound)
+    return { ok: false, text: `Bind failed: ${result?.reason ?? 'unknown reason'}` };
+  let lines = [`Bound ${result.channel} -> ${result.session} (${result.bot}).`];
+  if (result.previous) lines.push(`Previously ${result.previous.session} (${result.previous.bot}).`);
+  // An unverified bind must never read as success: the row exists but is not in effect.
+  if (!result.verified) lines.push('WARNING: the row was written but did not read back as requested.');
+  return { ok: result.verified === true, text: lines.join('\n') };
+}
+
+function formatUnbindResult(result) {
+  if (!result?.unbound)
+    return { ok: false, text: `Unbind failed: ${result?.reason ?? 'unknown reason'}` };
+  return {
+    ok: result.verified === true,
+    text: result.verified
+      ? `Unbound ${result.channel} from ${result.session}.`
+      : `Removed ${result.channel} from ${result.session} but could not confirm it is gone.`,
+  };
+}
+
+function formatBindingsResult(result) {
+  if (!result?.listed)
+    return { ok: false, text: `Could not list bindings: ${result?.reason ?? 'unknown reason'}` };
+  if (!result.count) return { ok: true, text: 'No channel bindings.' };
+  let lines = [`${result.count} binding${result.count === 1 ? '' : 's'}:`];
+  for (let binding of result.bindings) lines.push(`  ${describeBinding(binding)}`);
+  return { ok: true, text: lines.join('\n') };
+}
+
+// Build the transport-facing dispatcher.
+//
+//   getTool(name) -> ToolClass | null          the registry lookup (authority lives in the tool)
+//   send({ actor, channel, content }) -> result   how the answer gets back to Discord
+//
+// Returns async ({ text, actorID, channelID }) => { handled, ok, command, text }.
+// `handled: false` means "not a command of ours - frame it as a message".
+export function createDiscordCommandDispatcher({ getTool, send } = {}) {
+  if (typeof getTool !== 'function') throw new TypeError('createDiscordCommandDispatcher needs getTool()');
+  if (typeof send !== 'function') throw new TypeError('createDiscordCommandDispatcher needs send()');
+
+  return async function dispatchDiscordCommand({ text, actorID, channelID } = {}) {
+    let parsed = parseDiscordCommandLine(text);
+    if (!parsed) return { handled: false };
+    if (!actorID || !channelID) return { handled: false };
+
+    // The actor is the person who typed, in the discord namespace: the grant the tool
+    // checks must be THEIRS, not a service identity the transport happens to run under.
+    let actor = `discord:${actorID}`;
+    let [first, second, third] = parsed.args;
+
+    let toolName = parsed.command === 'discord-bind' ? 'discord:bind_channel'
+      : parsed.command === 'discord-unbind' ? 'discord:unbind_channel'
+      : 'discord:bindings';
+
+    let outcome;
+    try {
+      let ToolClass = getTool(toolName);
+      if (!ToolClass)
+        throw new Error(`${toolName} is not registered; the discord plugin may have failed to load`);
+      let tool = new ToolClass({});
+
+      if (parsed.command === 'discord-bind') {
+        outcome = formatBindResult(await tool.execute({
+          actor,
+          channel: first || channelID,
+          session: second,
+          ...(third ? { bot: third } : {}),
+        }));
+      } else if (parsed.command === 'discord-unbind') {
+        outcome = formatUnbindResult(await tool.execute({
+          actor,
+          channel: first || channelID,
+          session: second,
+        }));
+      } else {
+        outcome = formatBindingsResult(await tool.execute({
+          actor,
+          ...(first ? { session: first } : {}),
+        }));
+      }
+    } catch (error) {
+      // A broken tool must be visible to the person who typed, not silence.
+      outcome = { ok: false, text: `Command failed: ${String(error?.message || error)}` };
+    }
+
+    try {
+      await send({ actor, channel: channelID, content: outcome.text });
+    } catch (_error) {
+      // The command DID run. Losing the report must not be reported as a failed bind; there
+      // is nowhere left to say so, and the transport log is the host's business.
+    }
+
+    return { handled: true, ok: outcome.ok === true, command: parsed.command, text: outcome.text };
+  };
+}
+
 export function createChannelCommands() {
   class BindCommand {
     static description = 'Attach a Discord channel to a Kikx session and bot identity.';
@@ -163,9 +305,11 @@ export function registerChannelCommands({ registerCommand }) {
     throw new TypeError('registerChannelCommands needs registerCommand()');
 
   let { BindCommand, UnbindCommand, BindingsCommand } = createChannelCommands();
-  registerCommand('discord-bind', BindCommand);
-  registerCommand('discord-unbind', UnbindCommand);
-  registerCommand('discord-bindings', BindingsCommand);
+  // The underscore spelling is registered as an alias because it is the spelling people
+  // actually type (/discord_bind), and normalizeCommandName never maps '_' to '-'.
+  registerCommand('discord-bind', BindCommand, { aliases: ['discord_bind'] });
+  registerCommand('discord-unbind', UnbindCommand, { aliases: ['discord_unbind'] });
+  registerCommand('discord-bindings', BindingsCommand, { aliases: ['discord_bindings'] });
   return { BindCommand, UnbindCommand, BindingsCommand };
 }
 
