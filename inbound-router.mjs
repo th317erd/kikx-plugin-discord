@@ -52,6 +52,24 @@ import { audioAttachments, formatTranscript } from './transcribe.mjs';
 // The URLs are included deliberately. Without a URL the agent is told an image
 // exists and is given no way to reach it, which is the same class of failure
 // wearing a friendlier face.
+// Who was addressed. The coordinator model (owner, 2026-12-22) is that the channel's
+// coordinator relays a message to the "mentioned or implied" recipients - which requires the
+// mentions to survive the transport as facts, not as prose. Discord sends them as objects and
+// also embeds <@id> markup in the text; the objects are authoritative, so they are surfaced
+// explicitly rather than left to be scraped out of the message body.
+export function describeMessageMentions(data) {
+  if (!data || typeof data !== 'object') return '';
+  let ids = [];
+  for (let user of Array.isArray(data.mentions) ? data.mentions : []) {
+    if (user && user.id) ids.push('user:' + user.id);
+  }
+  for (let role of Array.isArray(data.mention_roles) ? data.mention_roles : []) {
+    if (typeof role === 'string' && role) ids.push('role:' + role);
+  }
+  if (data.mention_everyone === true) ids.push('everyone');
+  return ids.length ? '[mentions: ' + ids.join(', ') + ']' : '';
+}
+
 export function describeMessageMedia(data) {
   if (!data || typeof data !== 'object') return '';
 
@@ -304,8 +322,12 @@ export class DiscordInboundRouter {
     // words are the message and the file is context. An attachment-only message has no
     // caption, so the media description stands alone as the content.
     let media = describeMessageMedia(data);
+    let mentions = describeMessageMentions(data);
     if (!content && !media) return { handled: false, reason: 'empty_content_missing_intent' };
     if (media) content = content ? content + '\n' + media : media;
+    // Appended after the media line so a coordinator can still tell who was addressed, even
+    // when the caption is only a filename.
+    if (mentions) content = content ? content + '\n' + mentions : mentions;
 
     // A voice note is a message the agent cannot read: the attachment line names a file and
     // gives a URL, and nothing in the frame is the speaker's words. When a transcriber is
