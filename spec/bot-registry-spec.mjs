@@ -27,7 +27,37 @@
 // gateway at all and /health reports a single-identity bot list. That is the failure
 // this spec is written to cause first.
 
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+// HERMETICITY - and a real trap these fixtures fell into.
+//
+// Their fake ConfigStore falls through to process.env, which is faithful to core: the
+// process-env provider is a genuine ConfigStore source. The consequence is that the HOST
+// running the specs can supply the very key under test - and on wyatt-laptop it does,
+// because that machine exports KIKX_DISCORD_GATEWAY_ENABLED=false (it is deliberately
+// REST-only).
+//
+// The leak is invisible while the assertions concern tokens, and fatal the moment an
+// assertion concerns whether a gateway opened: every socket count then reads 0 for a
+// reason that has nothing to do with the code under test. Measured, not theorised: with
+// KIKX_DISCORD_* stripped at the shell, spec/bot-registry-spec.mjs went from 0/4 to 4/4
+// with no source change at all.
+//
+// So each file removes every KIKX_DISCORD_* key for its own process and restores them
+// afterwards. node --test runs each file in its own process, so it cannot leak sideways.
+const kikxDiscordEnv = (() => {
+  const saved = {};
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith('KIKX_DISCORD')) continue;
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  return saved;
+})();
+
+after(() => {
+  for (const [key, value] of Object.entries(kikxDiscordEnv)) process.env[key] = value;
+});
 import assert from 'node:assert/strict';
 
 import { setup } from '../index.mjs';
@@ -103,6 +133,11 @@ function buildPlugin({ config = {}, env = {} } = {}) {
     // lookup would fail the union test for the harness's reason, not the plugin's.
     readConfig: async (path, fallback = null) => {
       if (path in config) return config[path];
+      // The gateway host gate (topology.mjs, owner rule 2026-12-22) refuses any instance
+      // that does not declare an allowed host. This spec is about bot DISCOVERY, so it
+      // declares the production host for every case; a test that wants a refused host
+      // sets its own value through `config`. See spec/gateway-topology-spec.mjs.
+      if (path === '/kikx/discord/gateway/host') return 'atlas';
       let envKey = String(path).replace(/^\/+/, '').replace(/\/+$/, '')
         .split('/').filter(Boolean)
         .map((segment) => segment.replace(/[^A-Za-z0-9]/g, '_'))

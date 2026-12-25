@@ -31,6 +31,7 @@ import {
   BOT_STATE,
   LEGACY_BOT_KEY as REGISTRY_LEGACY_BOT_KEY,
 } from './bots.mjs';
+import { readGatewayHostVerdict } from './topology.mjs';
 
 export const pluginName = 'discord';
 
@@ -852,6 +853,10 @@ export function setup(provide) {
       tokenPresent: false,
       // null until gatewayLoop evaluates the off-switch; then true/false.
       gatewayEnabled: null,
+      // The host-gate verdict, null until gatewayLoop asks for it. Kept on the
+      // observation rather than recomputed per /health poll, so the answer cannot
+      // drift from the decision that actually governed the socket.
+      gatewayHost: null,
       lastDispatchAt: null,
       lastDispatchType: null,
       recentOutcomes: [],
@@ -918,6 +923,7 @@ export function setup(provide) {
       return {
         tokenPresent: observed.tokenPresent,
         gatewayEnabled: observed.gatewayEnabled,
+        gatewayHost: observed.gatewayHost,
         connected: status?.ready === true,
         gateway: status,
         startedAt: new Date(observed.startedAt).toISOString(),
@@ -1318,6 +1324,33 @@ export function setup(provide) {
         return;
       }
 
+      // WHERE THIS GATEWAY IS ALLOWED TO EXIST. Owner rule (2026-12-22): the Discord
+      // gateway belongs to atlas at kikx.taraani.org, and laptops must not have one.
+      //
+      // Ordered AFTER the token check and AFTER the off-switch, deliberately, so both
+      // existing diagnostics keep their meaning: a token-less instance still says
+      // "no bot token configured", and a REST-only instance still says "disabled by
+      // config". This gate answers a different question - not "is there a credential?"
+      // but "is this the machine that is supposed to be holding it open?" - and it is
+      // the ONLY one of the three that defaults to NO.
+      //
+      // Placed before any DiscordGateway is constructed, so a refused host does not
+      // merely fail to connect: it never builds a socket object at all. A refused host
+      // must be visible on /health (gatewayState: host-denied) and in the log by name,
+      // because a silent refusal is indistinguishable from a broken deployment.
+      let hostVerdict = await readGatewayHostVerdict(readConfig);
+      observed.gatewayHost = hostVerdict;
+      if (!hostVerdict.allowed) {
+        console.warn(`[discord] gateway not started: ${hostVerdict.reason}`);
+        return;
+      }
+      // An allowed verdict is logged too. "Silence" must never be the sign of a gate
+      // that passed: an operator needs to see the hatch when it is open.
+      if (hostVerdict.allowAnyHost)
+        console.warn(`[discord] gateway host check BYPASSED: ${hostVerdict.reason}`);
+      else
+        console.log(`[discord] gateway host check: ${hostVerdict.reason}`);
+
       // ONE GATEWAY PER CONFIGURED BOT. Discord delivers a message only to the app whose
       // bot is reading it, so a fleet of bots needs a fleet of gateways: the single-token
       // transport could send as Sans but never receive as Sans, which is why #sans was
@@ -1413,6 +1446,10 @@ export function setup(provide) {
         if (snap.connected === true) state = 'ready';
         else if (!snap.tokenPresent) state = 'no-token';
         else if (snap.gatewayEnabled === false) state = 'disabled';
+        // A host this deployment is not allowed to run a gateway on. Named as its own
+        // state rather than "disabled": they are different facts with different fixes
+        // (one is a decision, the other is a topology error).
+        else if (snap.gatewayHost && snap.gatewayHost.allowed === false) state = 'host-denied';
         // A configured gateway with NO life behind it (no transport flag, no live
         // socket) is down, not forever 'connecting'. 'connecting' now means a live
         // socket is working toward a session — both facts re-read per poll from
@@ -1426,6 +1463,11 @@ export function setup(provide) {
           gatewayState: state,
           tokenPresent: snap.tokenPresent,
           gatewayEnabled: snap.gatewayEnabled,
+          // Which host this instance believes it is, and whether that host may hold a
+          // gateway open. Identity plus verdict plus reason, so a refused deployment is
+          // diagnosable from an HTTP GET alone - the failure this gate exists to make
+          // impossible is one nobody can see. No credential, no channel, no author.
+          gatewayHost: snap.gatewayHost,
           connected: snap.connected,
           botUserId: snap.gateway?.userId ?? null,
           inboundChannelID: snap.inboundChannelID,

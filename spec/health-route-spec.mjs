@@ -12,11 +12,47 @@
 //   4. The gateway off-switch -> 'disabled', not a mystery.
 //   5. The bot token never appears in the body.
 
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+// HERMETICITY - and a real trap these fixtures fell into.
+//
+// Their fake ConfigStore falls through to process.env, which is faithful to core: the
+// process-env provider is a genuine ConfigStore source. The consequence is that the HOST
+// running the specs can supply the very key under test - and on wyatt-laptop it does,
+// because that machine exports KIKX_DISCORD_GATEWAY_ENABLED=false (it is deliberately
+// REST-only).
+//
+// The leak is invisible while the assertions concern tokens, and fatal the moment an
+// assertion concerns whether a gateway opened: every socket count then reads 0 for a
+// reason that has nothing to do with the code under test. Measured, not theorised: with
+// KIKX_DISCORD_* stripped at the shell, spec/bot-registry-spec.mjs went from 0/4 to 4/4
+// with no source change at all.
+//
+// So each file removes every KIKX_DISCORD_* key for its own process and restores them
+// afterwards. node --test runs each file in its own process, so it cannot leak sideways.
+const kikxDiscordEnv = (() => {
+  const saved = {};
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith('KIKX_DISCORD')) continue;
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  return saved;
+})();
+
+after(() => {
+  for (const [key, value] of Object.entries(kikxDiscordEnv)) process.env[key] = value;
+});
 import assert from 'node:assert/strict';
 
 import { setup } from '../index.mjs';
 import { OP } from '../gateway.mjs';
+
+// The declared gateway host for this fixture. The gateway host gate (topology.mjs,
+// owner rule 2026-12-22) refuses any instance that does not name an allowed host, so a
+// spec that wants a live gateway must say which host it is pretending to be. Naming it
+// here rather than defaulting it in the plugin is the point: absence must deny.
+const GATEWAY_HOST_UNDER_TEST = 'atlas';
 
 const TOKEN = 'bot-token-secret-value';
 
@@ -72,6 +108,11 @@ function buildPlugin({ token = null, enabled = undefined } = {}) {
       if (path === '/kikx/discord/bot/token') return token;
       if (path === '/kikx/discord/public/key') return null;
       if (path === '/kikx/discord/gateway/enabled') return enabled;
+      // Declared production host. /health is the surface the topology gate reports
+      // through, but THIS spec owns the pre-existing gatewayState contract, so it
+      // declares an allowed host to keep that contract the subject. The host-denied
+      // body is owned by spec/gateway-topology-spec.mjs.
+      if (path === '/kikx/discord/gateway/host') return GATEWAY_HOST_UNDER_TEST;
       return null;
     },
     // resolveIdentity always returns null: if the health route ever consults
